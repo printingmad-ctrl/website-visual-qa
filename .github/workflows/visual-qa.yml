@@ -1,0 +1,132 @@
+name: Website visual QA
+on:
+  workflow_dispatch:
+    inputs:
+      site:
+        description: Public website to check
+        required: true
+        default: warzone
+        type: choice
+        options: [warzone, dtfx, printingmad, dtfprintingdirect, just4babys, all]
+      path:
+        description: Public path (single site only, no query)
+        required: false
+        default: '/'
+        type: string
+permissions:
+  contents: read
+jobs:
+  visual-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Playwright
+        run: |
+          npm install --no-save --ignore-scripts playwright@1.56.1
+          npx playwright install --with-deps chromium
+      - name: Capture and inspect
+        env:
+          QA_SITE: ${{ inputs.site }}
+          QA_PATH: ${{ inputs.path }}
+        run: |
+          mkdir -p evidence
+          cat > visual-qa.cjs <<'JS'
+          const { chromium } = require('playwright');
+          const fs = require('node:fs');
+          const sites = {
+            warzone: 'https://warzonepromotions.co.uk',
+            dtfx: 'https://dtfx.co.uk',
+            printingmad: 'https://printingmad.co.uk',
+            dtfprintingdirect: 'https://dtfprintingdirect.co.uk',
+            just4babys: 'https://just4babys.co.uk'
+          };
+          const chosen = process.env.QA_SITE || 'warzone';
+          const path = process.env.QA_PATH || '/';
+          const forbidden = /(?:^|\/)(?:wp-admin|wp-login\.php|wp-json|checkout|cart|basket|my-account|account|logout|login|admin|staging|order-pay|order-received|customer|private)(?:\/|$)/i;
+          if (!(chosen === 'all' || Object.hasOwn(sites, chosen))) throw Error('Unknown site');
+          if (!/^\/(?!\/)[a-zA-Z0-9/_\-.~]*$/.test(path) || path.includes('..') || forbidden.test(path)) throw Error('Use a safe public path without query strings');
+          if (chosen === 'all' && path !== '/') throw Error('All sites supports homepages only');
+          const selected = chosen === 'all' ? Object.keys(sites) : [chosen];
+          const report = { startedAt: new Date().toISOString(), results: [], note: 'Automated observations are not visual approval. No forms, orders, logins or payments.' };
+          function save() { fs.writeFileSync('evidence/report.json', JSON.stringify(report,null,2)); }
+          (async () => {
+            const browser = await chromium.launch({headless:true});
+            try {
+              for (const name of selected) {
+                for (const width of [320,390,768,1440]) {
+                  const url = new URL(path, sites[name]);
+                  const row = {site:name, requestedUrl:url.href, viewportWidth:width, viewportHeight:900, warnings:[]};
+                  report.results.push(row);
+                  const context = await browser.newContext({viewport:{width,height:900},deviceScaleFactor:1,isMobile:width<768,hasTouch:width<768});
+                  try {
+                    const page = await context.newPage();
+                    const ownHost = h => h.replace(/^www\./,'')===url.hostname.replace(/^www\./,'');
+                    await page.route('**/*', async route => {
+                      const req = route.request();
+                      const u = new URL(req.url());
+                      if (!['GET','HEAD'].includes(req.method())) return route.abort();
+                      if (req.isNavigationRequest() && req.frame() === page.mainFrame() && (!ownHost(u.hostname) || u.search || forbidden.test(u.pathname))) return route.abort();
+                      return route.continue();
+                    });
+                    const errors = [];
+                    page.on('pageerror', e => errors.push(String(e).slice(0,300)));
+                    const response = await page.goto(url.href,{waitUntil:'domcontentloaded',timeout:30000});
+                    row.status = response?.status();
+                    if (!response || response.status()>=400) throw Error('Page load unsuccessful');
+                    await page.evaluate(() => Promise.race([document.fonts?.ready,new Promise(r=>setTimeout(r,3000))])).catch(()=>{});
+                    await page.waitForTimeout(1000);
+                    await page.evaluate(async () => {
+                      for (let y=0;y<Math.min(document.body.scrollHeight,14000);y+=700) {
+                        window.scrollTo(0,y); await new Promise(r=>setTimeout(r,65));
+                      }
+                      window.scrollTo(0,0);
+                    });
+                    await page.waitForTimeout(500);
+                    row.finalUrl = page.url();
+                    row.title = await page.title();
+                    row.measurements = await page.evaluate(() => {
+                      const root = document.documentElement;
+                      const badImages = [...document.images].filter(i=>i.complete && !i.naturalWidth && i.getBoundingClientRect().width>0).map(i=>({alt:i.alt,source:(i.currentSrc||i.src).split('?')[0]})).slice(0,40);
+                      const overflow = [...document.querySelectorAll('body *')].filter(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'&&(r.right>root.clientWidth+2||r.left< -2)}).slice(0,25).map(e=>({tag:e.tagName,id:e.id,className:String(e.className).slice(0,150)}));
+                      const smallTargets = [...document.querySelectorAll('a,button')].filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&(r.width<24||r.height<24)}).length;
+                      const links = [...new Set([...document.querySelectorAll('a[href]')].map(a=>a.href))].filter(s=>{try{const u=new URL(s);return u.protocol==='https:'&&u.hostname===location.hostname&&!u.search&&!u.hash;}catch{return false}}).slice(0,100);
+                      return {layoutWidth:root.clientWidth,scrollWidth:root.scrollWidth,pageHeight:root.scrollHeight,horizontalOverflow:root.scrollWidth>root.clientWidth+2,brokenImages:badImages,overflowCandidates:overflow,smallTargetCandidates:smallTargets,missingImageAlt:[...document.images].filter(i=>!i.hasAttribute('alt')).length,links};
+                    });
+                    row.pageErrors=errors.slice(0,20);
+                    if (row.measurements.horizontalOverflow) row.warnings.push('Horizontal overflow');
+                    if (row.measurements.brokenImages.length) row.warnings.push('Broken visible images');
+                    if (row.measurements.missingImageAlt) row.warnings.push('Missing alt attributes');
+                    if (errors.length) row.warnings.push('JavaScript errors');
+                    const prefix='evidence/'+name+'-'+width;
+                    await page.screenshot({path:prefix+'-viewport.png',animations:'disabled',timeout:20000});
+                    if (row.measurements.pageHeight<=24000) await page.screenshot({path:prefix+'-full.png',fullPage:true,animations:'disabled',timeout:30000});
+                    else row.warnings.push('Full-page capture omitted: page over 24000px');
+                    if(width===1440){
+                      row.linkChecks=[];
+                      const safe = row.measurements.links.filter(s=>{const u=new URL(s);return !forbidden.test(u.pathname)&&!/(add-to-cart|remove-item|download|delete|action|unsubscribe|reset|register|preview|feed)/i.test(u.pathname)&& /^\/(?:$|(?:events|results|fighters|gyms|news|regions|product-category|product|shop|about|contact|fight-galleries|videos)(?:\/|$))/.test(u.pathname)}).slice(0,12);
+                      for(const link of safe){try{const r=await context.request.head(link,{timeout:7000,maxRedirects:0,failOnStatusCode:false});row.linkChecks.push({url:link,status:r.status(),note:r.status()===405?'HEAD not supported; inconclusive':undefined});await r.dispose();}catch(e){row.linkChecks.push({url:link,error:String(e).slice(0,180)});}}
+                    }
+                    delete row.measurements.links;
+                  }catch(e){row.error=String(e).slice(0,500);}finally{await context.close();save();}
+                }
+              }
+            }finally{await browser.close();save();}
+            const md=['# Visual QA report','','Inspect actual PNGs before approving changes.','', '| Site | Width | HTTP | Overflow | Broken images | Status |','|---|---:|---:|---|---:|---|'];
+            for(const r of report.results) md.push(['',r.site,r.viewportWidth,r.status??'—',r.measurements?.horizontalOverflow??'unknown',r.measurements?.brokenImages?.length??'—',r.error?'ERROR':r.warnings.length?'REVIEW':'Captured',''].join(' | '));
+            fs.writeFileSync('evidence/summary.md',md.join('\n')+'\n');
+            if(process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,md.join('\n')+'\n');
+            if(report.results.some(r=>r.error)) process.exitCode=1;
+          })().catch(e=>{console.error(e);save();process.exitCode=1});
+          JS
+          node visual-qa.cjs
+      - name: Upload screenshots and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-evidence
+          path: evidence/
+          retention-days: 3
+          if-no-files-found: warn
