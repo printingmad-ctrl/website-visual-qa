@@ -7,13 +7,13 @@ on:
         required: true
         default: warzone
         type: choice
-        options: [warzone, dtfx, printingmad, dtfprintingdirect, just4babys, all]
+        options: [warzone, warzone-editorial, dtfx, printingmad, dtfprintingdirect, just4babys, all]
       viewport:
         description: Single viewport recommended to reduce server load
         required: true
         default: '1440'
         type: choice
-        options: ['320', '390', '768', '1440', 'all']
+        options: ['320', '390', '768', '1440', 'review', 'all']
       path:
         description: Public path (single site only, no query)
         required: false
@@ -53,21 +53,33 @@ jobs:
           const chosen = process.env.QA_SITE || 'warzone';
           const path = process.env.QA_PATH || '/';
           const forbidden = /(?:^|\/)(?:wp-admin|wp-login\.php|wp-json|checkout|cart|basket|my-account|account|logout|login|admin|staging|order-pay|order-received|customer|private)(?:\/|$)/i;
-          if (!(chosen === 'all' || Object.hasOwn(sites, chosen))) throw Error('Unknown site');
+          if (!(chosen === 'all' || chosen === 'warzone-editorial' || Object.hasOwn(sites, chosen))) throw Error('Unknown site');
           if (!/^\/(?!\/)[a-zA-Z0-9/_\-.~]*$/.test(path) || path.includes('..') || forbidden.test(path)) throw Error('Use a safe public path without query strings');
-          if (chosen === 'all' && path !== '/') throw Error('All sites supports homepages only');
+          if (['all','warzone-editorial'].includes(chosen) && path !== '/') throw Error('Preset requires default path /');
           const viewport = process.env.QA_VIEWPORT || '1440';
-          if (!['320','390','768','1440','all'].includes(viewport)) throw Error('Unknown viewport');
-          const widths = viewport === 'all' ? [320,390,768,1440] : [Number(viewport)];
+          if (!['320','390','768','1440','review','all'].includes(viewport)) throw Error('Unknown viewport');
+          const widths = viewport === 'all' ? [320,390,768,1440] : viewport === 'review' ? [390,1440] : [Number(viewport)];
           const selected = chosen === 'all' ? Object.keys(sites) : [chosen];
+          const batch = chosen === 'warzone-editorial';
+          const editorialPaths = [
+            ['home','/'],
+            ['gorilla','/gorilla-christmas-special-bolton-warzone-coverage/'],
+            ['tyers','/joe-tyers-liverpool-sanchez-december-2026/'],
+            ['ufc335','/ufc-335-oliveira-lopes-december-2026-preview/'],
+            ['mfp','/mfp-black-eye-friday-sunderland-december-2026/'],
+            ['mfp-guide','/events/mfp-black-eye-friday/'],
+            ['avs','/ash-visual-studios/']
+          ];
+          const targets = batch ? editorialPaths.map(([label,pagePath])=>({name:'warzone',label,pagePath})) : selected.map(name=>({name,label:name,pagePath:path}));
           const report = { startedAt: new Date().toISOString(), results: [], note: 'Automated observations are not visual approval. No forms, orders, logins or payments.' };
           function save() { fs.writeFileSync('evidence/report.json', JSON.stringify(report,null,2)); }
           (async () => {
             const browser = await chromium.launch({headless:true});
             try {
-              siteLoop: for (const name of selected) {
+              siteLoop: for (const {name,label,pagePath} of targets) {
                 for (const width of widths) {
-                  const url = new URL(path, sites[name]);
+                  if (batch && report.results.length) await new Promise(r=>setTimeout(r,20000));
+                  const url = new URL(pagePath, sites[name]);
                   const row = {site:name, requestedUrl:url.href, viewportWidth:width, viewportHeight:900, warnings:[]};
                   report.results.push(row);
                   const context = await browser.newContext({viewport:{width,height:900},deviceScaleFactor:1,isMobile:width<768,hasTouch:width<768});
@@ -113,13 +125,13 @@ jobs:
                     if (row.measurements.brokenImages.length) row.warnings.push('Broken visible images');
                     if (row.measurements.missingImageAlt) row.warnings.push('Missing alt attributes');
                     if (errors.length) row.warnings.push('JavaScript errors');
-                    const prefix='evidence/'+name+'-'+width;
+                    const prefix='evidence/'+label+'-'+width;
                     await page.screenshot({path:prefix+'-viewport.png',animations:'disabled',timeout:20000});
                     if (row.measurements.pageHeight<=24000) await page.screenshot({path:prefix+'-full.png',fullPage:true,animations:'disabled',timeout:30000});
                     else row.warnings.push('Full-page capture omitted: page over 24000px');
                     row.rateLimitedResources = [...new Set(limited)].slice(0,40);
                     if (limited.length) { row.warnings.push('Resource requests rate limited; stopping without retries'); delete row.measurements.links; break siteLoop; }
-                    if(width===1440){
+                    if(width===1440 && !batch){
                       row.linkChecks=[];
                       const safe = row.measurements.links.filter(s=>{const u=new URL(s);return !forbidden.test(u.pathname)&&!/(add-to-cart|remove-item|download|delete|action|unsubscribe|reset|register|preview|feed)/i.test(u.pathname)&& /^\/(?:$|(?:events|results|fighters|gyms|news|regions|product-category|product|shop|about|contact|fight-galleries|videos)(?:\/|$))/.test(u.pathname)}).slice(0,12);
                       for(const link of safe){try{const r=await context.request.head(link,{timeout:7000,maxRedirects:0,failOnStatusCode:false});row.linkChecks.push({url:link,status:r.status(),note:r.status()===405?'HEAD not supported; inconclusive':undefined});const status=r.status();await r.dispose();if(status===429){row.warnings.push('Link checks rate limited; stopping');break siteLoop;}}catch(e){row.linkChecks.push({url:link,error:String(e).slice(0,180)});}}
@@ -129,8 +141,8 @@ jobs:
                 }
               }
             }finally{await browser.close();save();}
-            const md=['# Visual QA report','','Inspect actual PNGs before approving changes.','', '| Site | Width | HTTP | Overflow | Broken images | Status |','|---|---:|---:|---|---:|---|'];
-            for(const r of report.results) md.push(['',r.site,r.viewportWidth,r.status??'—',r.measurements?.horizontalOverflow??'unknown',r.measurements?.brokenImages?.length??'—',r.error?'ERROR':r.warnings.length?'REVIEW':'Captured',''].join(' | '));
+            const md=['# Visual QA report','','Inspect actual PNGs before approving changes.','', '| Page | Width | HTTP | Overflow | Broken images | Status |','|---|---:|---:|---|---:|---|'];
+            for(const r of report.results) md.push(['',r.requestedUrl,r.viewportWidth,r.status??'—',r.measurements?.horizontalOverflow??'unknown',r.measurements?.brokenImages?.length??'—',r.error?'ERROR':r.warnings.length?'REVIEW':'Captured',''].join(' | '));
             fs.writeFileSync('evidence/summary.md',md.join('\n')+'\n');
             if(process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,md.join('\n')+'\n');
             if(report.results.some(r=>r.error)) process.exitCode=1;
