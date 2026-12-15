@@ -8,6 +8,12 @@ on:
         default: warzone
         type: choice
         options: [warzone, dtfx, printingmad, dtfprintingdirect, just4babys, all]
+      viewport:
+        description: Single viewport recommended to reduce server load
+        required: true
+        default: '1440'
+        type: choice
+        options: ['320', '390', '768', '1440', 'all']
       path:
         description: Public path (single site only, no query)
         required: false
@@ -30,6 +36,7 @@ jobs:
       - name: Capture and inspect
         env:
           QA_SITE: ${{ inputs.site }}
+          QA_VIEWPORT: ${{ inputs.viewport }}
           QA_PATH: ${{ inputs.path }}
         run: |
           mkdir -p evidence
@@ -49,14 +56,17 @@ jobs:
           if (!(chosen === 'all' || Object.hasOwn(sites, chosen))) throw Error('Unknown site');
           if (!/^\/(?!\/)[a-zA-Z0-9/_\-.~]*$/.test(path) || path.includes('..') || forbidden.test(path)) throw Error('Use a safe public path without query strings');
           if (chosen === 'all' && path !== '/') throw Error('All sites supports homepages only');
+          const viewport = process.env.QA_VIEWPORT || '1440';
+          if (!['320','390','768','1440','all'].includes(viewport)) throw Error('Unknown viewport');
+          const widths = viewport === 'all' ? [320,390,768,1440] : [Number(viewport)];
           const selected = chosen === 'all' ? Object.keys(sites) : [chosen];
           const report = { startedAt: new Date().toISOString(), results: [], note: 'Automated observations are not visual approval. No forms, orders, logins or payments.' };
           function save() { fs.writeFileSync('evidence/report.json', JSON.stringify(report,null,2)); }
           (async () => {
             const browser = await chromium.launch({headless:true});
             try {
-              for (const name of selected) {
-                for (const width of [320,390,768,1440]) {
+              siteLoop: for (const name of selected) {
+                for (const width of widths) {
                   const url = new URL(path, sites[name]);
                   const row = {site:name, requestedUrl:url.href, viewportWidth:width, viewportHeight:900, warnings:[]};
                   report.results.push(row);
@@ -72,9 +82,12 @@ jobs:
                       return route.continue();
                     });
                     const errors = [];
+                    const limited = [];
+                    page.on('response', r => { if(r.status()===429) limited.push(r.url().split('?')[0]); });
                     page.on('pageerror', e => errors.push(String(e).slice(0,300)));
                     const response = await page.goto(url.href,{waitUntil:'domcontentloaded',timeout:30000});
                     row.status = response?.status();
+                    if (row.status === 429) { row.error = 'Server rate limited; stopping run without retries'; row.retryAfter = response.headers()['retry-after']; break siteLoop; }
                     if (!response || response.status()>=400) throw Error('Page load unsuccessful');
                     await page.evaluate(() => Promise.race([document.fonts?.ready,new Promise(r=>setTimeout(r,3000))])).catch(()=>{});
                     await page.waitForTimeout(1000);
@@ -104,10 +117,12 @@ jobs:
                     await page.screenshot({path:prefix+'-viewport.png',animations:'disabled',timeout:20000});
                     if (row.measurements.pageHeight<=24000) await page.screenshot({path:prefix+'-full.png',fullPage:true,animations:'disabled',timeout:30000});
                     else row.warnings.push('Full-page capture omitted: page over 24000px');
+                    row.rateLimitedResources = [...new Set(limited)].slice(0,40);
+                    if (limited.length) { row.warnings.push('Resource requests rate limited; stopping without retries'); delete row.measurements.links; break siteLoop; }
                     if(width===1440){
                       row.linkChecks=[];
                       const safe = row.measurements.links.filter(s=>{const u=new URL(s);return !forbidden.test(u.pathname)&&!/(add-to-cart|remove-item|download|delete|action|unsubscribe|reset|register|preview|feed)/i.test(u.pathname)&& /^\/(?:$|(?:events|results|fighters|gyms|news|regions|product-category|product|shop|about|contact|fight-galleries|videos)(?:\/|$))/.test(u.pathname)}).slice(0,12);
-                      for(const link of safe){try{const r=await context.request.head(link,{timeout:7000,maxRedirects:0,failOnStatusCode:false});row.linkChecks.push({url:link,status:r.status(),note:r.status()===405?'HEAD not supported; inconclusive':undefined});await r.dispose();}catch(e){row.linkChecks.push({url:link,error:String(e).slice(0,180)});}}
+                      for(const link of safe){try{const r=await context.request.head(link,{timeout:7000,maxRedirects:0,failOnStatusCode:false});row.linkChecks.push({url:link,status:r.status(),note:r.status()===405?'HEAD not supported; inconclusive':undefined});const status=r.status();await r.dispose();if(status===429){row.warnings.push('Link checks rate limited; stopping');break siteLoop;}}catch(e){row.linkChecks.push({url:link,error:String(e).slice(0,180)});}}
                     }
                     delete row.measurements.links;
                   }catch(e){row.error=String(e).slice(0,500);}finally{await context.close();save();}
